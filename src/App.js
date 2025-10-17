@@ -16,9 +16,13 @@ import {
 } from '@heroicons/react/24/outline'; // Using outline icons for line-based style
 
 
-// --- Helper Functions (تم نقلها خارج المكون لجعلها مستقرة) ---
+// --- Helper Functions (خارج المكون) ---
 
-// Displays standardized notifications using react-toastify
+/**
+ * Displays standardized notifications using react-toastify
+ * @param {string} msg - The message to display.
+ * @param {'info'|'success'|'warning'|'error'} [type='info'] - The type of notification.
+ */
 const showNotification = (msg, type = 'info') => {
   switch (type) {
     case 'success':
@@ -36,7 +40,11 @@ const showNotification = (msg, type = 'info') => {
   }
 };
 
-// Sanitizes a filename by removing special characters and excess whitespace
+/**
+ * Sanitizes a filename by removing special characters and excess whitespace
+ * @param {string} filename - The original filename/title.
+ * @returns {string} - The sanitized filename.
+ */
 const sanitizeFilename = (filename) => {
   // Unicode-aware regex to allow letters, numbers, and spaces
   let sanitized = filename.replace(/[^\p{L}\p{N}\s]+/gu, '').trim();
@@ -81,6 +89,116 @@ function App() {
   const isProcessingQueueRef = useRef(false);
   const navigate = useNavigate();
   const location = useLocation();
+
+  // --- Download Management Functions (معالجة ESLint) ---
+
+  // Polls the server to get real-time download status (progress, status, size)
+  const checkDownloadStatus = useCallback((downloadId) => { // تم إضافة useCallback
+    const interval = setInterval(async () => {
+      try {
+        // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
+        const response = await fetch(`http://localhost:5000/download-status/${downloadId}`);
+        const data = await response.json();
+
+        setDownloads(prev => {
+          const updatedDownload = {
+            ...prev[downloadId],
+            progress: data.progress,
+            status: data.status,
+            fileSize: data.fileSize || prev[downloadId]?.fileSize,
+            format: data.format || prev[downloadId]?.format
+          };
+          return { ...prev, [downloadId]: updatedDownload };
+        });
+
+        // Stop polling and update UI/queue upon final status
+        if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
+          clearInterval(interval);
+          isProcessingQueueRef.current = false; // Allow next item to be processed
+
+          if (data.status === 'completed') {
+            showNotification(`اكتمل تحميل ${data.title}.`, 'success');
+            setDownloads(prev => ({
+              ...prev,
+              [downloadId]: {
+                ...prev[downloadId],
+                progress: 100,
+                status: 'completed',
+                // Construct final download URL
+                // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
+                fileUrl: data.tempFilename ? `http://localhost:5000/download-final/${data.tempFilename}?title=${encodeURIComponent(data.title)}&format=${data.format}` : null,
+                fileSize: data.fileSize || prev[downloadId]?.fileSize,
+                format: data.format || prev[downloadId]?.format
+              }
+            }));
+          } else {
+            showNotification(`${data.status === 'cancelled' ? 'تم إلغاء' : 'فشل'} تحميل ${data.title}.`, data.status === 'cancelled' ? 'warning' : 'error');
+            // Remove failed/cancelled download from the active list
+            setDownloads(prevDownloads => {
+              const newDownloads = { ...prevDownloads };
+              delete newDownloads[downloadId];
+              return newDownloads;
+            });
+          }
+
+          setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove processed item from queue
+        }
+      } catch (error) {
+        console.error('Error checking download status:', error);
+        clearInterval(interval);
+        isProcessingQueueRef.current = false;
+        showNotification('فشل تتبع حالة التحميل.', 'error');
+        // Clean up UI state
+        setDownloads(prevDownloads => {
+          const newDownloads = { ...prevDownloads };
+          delete newDownloads[downloadId];
+          return newDownloads;
+        });
+        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the problematic item
+      }
+    }, 1000); // Poll every second
+    return () => clearInterval(interval); // Cleanup function for safety
+  }, []); // لا تحتاج مصفوفة الاعتماديات هذه إلى `setDownloads` و `setDownloadQueue` لأنها تستخدم شكل دالة تحديث الحالة
+
+  // Initiates the download for the next item in the queue
+  const processDownloadQueue = useCallback(async () => { // تم إضافة useCallback
+    // Only proceed if there are items and no download is currently in progress
+    if (downloadQueue.length > 0 && !isProcessingQueueRef.current) {
+      isProcessingQueueRef.current = true;
+      const nextVideo = downloadQueue[0];
+      try {
+        const sanitizedTitle = sanitizeFilename(nextVideo.title);
+        // Start the single video download via API
+        // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
+        const response = await fetch(`http://localhost:5000/download-single?url=${encodeURIComponent(nextVideo.url)}&format=${nextVideo.format}&quality=${nextVideo.quality}&title=${encodeURIComponent(sanitizedTitle)}`);
+        const data = await response.json();
+
+        if (response.ok) {
+          // Add the download to the 'downloads' list to show progress
+          setDownloads(prev => ({
+            ...prev,
+            [data.downloadId]: {
+              title: sanitizedTitle,
+              status: 'in_progress',
+              progress: 0,
+              error: null,
+              isBatch: false,
+              format: nextVideo.format
+            }
+          }));
+          showNotification(`بدأ تنزيل ${nextVideo.title}.`, 'info');
+          checkDownloadStatus(data.downloadId); // Start polling for status updates
+        } else {
+          throw new Error(data.error);
+        }
+      } catch (error) {
+        console.error('Error starting download:', error);
+        isProcessingQueueRef.current = false;
+        showNotification(`فشل بدء التحميل: ${error.message}`, 'error');
+        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the failed item
+      }
+    }
+  }, [downloadQueue, isProcessingQueueRef, checkDownloadStatus]); // تم اختصار الاعتماديات إلى الأساسيات
 
   // --- Effects ---
 
@@ -152,115 +270,9 @@ function App() {
     return () => clearInterval(interval); // Cleanup function
   }, []);
 
-  // --- Download Management Functions ---
-
-  // Polls the server to get real-time download status (progress, status, size)
-  const checkDownloadStatus = useCallback((downloadId) => { // تم إضافة useCallback
-    const interval = setInterval(async () => {
-      try {
-        const response = await fetch(`http://localhost:5000/download-status/${downloadId}`);
-        const data = await response.json();
-
-        setDownloads(prev => {
-          const updatedDownload = {
-            ...prev[downloadId],
-            progress: data.progress,
-            status: data.status,
-            fileSize: data.fileSize || prev[downloadId]?.fileSize,
-            format: data.format || prev[downloadId]?.format
-          };
-          return { ...prev, [downloadId]: updatedDownload };
-        });
-
-        // Stop polling and update UI/queue upon final status
-        if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
-          clearInterval(interval);
-          isProcessingQueueRef.current = false; // Allow next item to be processed
-
-          if (data.status === 'completed') {
-            showNotification(`اكتمل تحميل ${data.title}.`, 'success');
-            setDownloads(prev => ({
-              ...prev,
-              [downloadId]: {
-                ...prev[downloadId],
-                progress: 100,
-                status: 'completed',
-                // Construct final download URL
-                fileUrl: data.tempFilename ? `http://localhost:5000/download-final/${data.tempFilename}?title=${encodeURIComponent(data.title)}&format=${data.format}` : null,
-                fileSize: data.fileSize || prev[downloadId]?.fileSize,
-                format: data.format || prev[downloadId]?.format
-              }
-            }));
-          } else {
-            showNotification(`${data.status === 'cancelled' ? 'تم إلغاء' : 'فشل'} تحميل ${data.title}.`, data.status === 'cancelled' ? 'warning' : 'error');
-            // Remove failed/cancelled download from the active list
-            setDownloads(prevDownloads => {
-              const newDownloads = { ...prevDownloads };
-              delete newDownloads[downloadId];
-              return newDownloads;
-            });
-          }
-
-          setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove processed item from queue
-        }
-      } catch (error) {
-        console.error('Error checking download status:', error);
-        clearInterval(interval);
-        isProcessingQueueRef.current = false;
-        showNotification('فشل تتبع حالة التحميل.', 'error');
-        // Clean up UI state
-        setDownloads(prevDownloads => {
-          const newDownloads = { ...prevDownloads };
-          delete newDownloads[downloadId];
-          return newDownloads;
-        });
-        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the problematic item
-      }
-    }, 1000); // Poll every second
-    return () => clearInterval(interval); // Cleanup function for safety
-  }, [setDownloads, isProcessingQueueRef, setDownloadQueue]); // تم إضافة الاعتماديات
-
-  // Initiates the download for the next item in the queue
-  const processDownloadQueue = useCallback(async () => { // تم إضافة useCallback
-    // Only proceed if there are items and no download is currently in progress
-    if (downloadQueue.length > 0 && !isProcessingQueueRef.current) {
-      isProcessingQueueRef.current = true;
-      const nextVideo = downloadQueue[0];
-      try {
-        const sanitizedTitle = sanitizeFilename(nextVideo.title);
-        // Start the single video download via API
-        const response = await fetch(`http://localhost:5000/download-single?url=${encodeURIComponent(nextVideo.url)}&format=${nextVideo.format}&quality=${nextVideo.quality}&title=${encodeURIComponent(sanitizedTitle)}`);
-        const data = await response.json();
-
-        if (response.ok) {
-          // Add the download to the 'downloads' list to show progress
-          setDownloads(prev => ({
-            ...prev,
-            [data.downloadId]: {
-              title: sanitizedTitle,
-              status: 'in_progress',
-              progress: 0,
-              error: null,
-              isBatch: false,
-              format: nextVideo.format
-            }
-          }));
-          showNotification(`بدأ تنزيل ${nextVideo.title}.`, 'info');
-          checkDownloadStatus(data.downloadId); // Start polling for status updates
-        } else {
-          throw new Error(data.error);
-        }
-      } catch (error) {
-        console.error('Error starting download:', error);
-        isProcessingQueueRef.current = false;
-        showNotification(`فشل بدء التحميل: ${error.message}`, 'error');
-        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the failed item
-      }
-    }
-  }, [downloadQueue, isProcessingQueueRef, setDownloads, checkDownloadStatus, setDownloadQueue]); // تم إضافة الاعتماديات المطلوبة
-
-  // Effect to process the download queue sequentially (الـ useEffect المسبب للمشكلة)
+  // Effect to process the download queue sequentially (تم إصلاح المشكلة هنا)
   useEffect(() => {
+    // هذه الدالة الآن مستقرة بسبب استخدام useCallback في تعريفها.
     processDownloadQueue();
   }, [downloadQueue, processDownloadQueue]); // تم إضافة processDownloadQueue كاعتمادية
 
@@ -283,6 +295,7 @@ function App() {
 
     try {
       // Call the backend API for search or playlist fetching
+      // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
       const response = await fetch(`http://localhost:5000/search-or-playlist?query=${encodeURIComponent(query)}`);
       const data = await response.json();
 
@@ -381,6 +394,7 @@ function App() {
 
     try {
       // API call to start the ZIP batch process
+      // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
       const response = await fetch('http://localhost:5000/download-zip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -409,6 +423,7 @@ function App() {
         }
       }));
       showNotification('تم تجهيز الملف المضغوط. سيبدأ التحميل تلقائيًا.', 'success');
+      // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
       window.location.href = `http://localhost:5000${data.url}`; // Trigger browser download
 
     } catch (error) {
@@ -429,6 +444,7 @@ function App() {
   // Cancels a currently running download process on the server
   const cancelDownload = async (downloadId) => {
     try {
+      // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
       const response = await fetch(`http://localhost:5000/cancel-download/${downloadId}`);
       const data = await response.json();
       if (response.ok) {
@@ -467,6 +483,7 @@ function App() {
       setMediaType('');
       showNotification('جارٍ جلب رابط المعاينة...', 'info');
 
+      // NOTE: يجب تحديث هذا الرابط ليناسب استضافتك الخلفية (backend)
       const previewUrl = `http://localhost:5000/preview?url=${encodeURIComponent(video.url)}`;
       const response = await fetch(previewUrl);
 
