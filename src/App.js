@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react'; // تم إضافة useCallback
 import { ToastContainer, toast, Flip } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
 import { Routes, Route, useNavigate, useLocation } from 'react-router-dom';
@@ -14,6 +14,38 @@ import {
   InformationCircleIcon, ArchiveBoxArrowDownIcon,
   ClipboardDocumentListIcon // For download manager
 } from '@heroicons/react/24/outline'; // Using outline icons for line-based style
+
+
+// --- Helper Functions (تم نقلها خارج المكون لجعلها مستقرة) ---
+
+// Displays standardized notifications using react-toastify
+const showNotification = (msg, type = 'info') => {
+  switch (type) {
+    case 'success':
+      toast.success(msg, { className: 'bg-accent-DEFAULT text-white' });
+      break;
+    case 'warning':
+      toast.warn(msg, { className: 'bg-warning-DEFAULT text-white' });
+      break;
+    case 'error':
+      toast.error(msg, { className: 'bg-danger-DEFAULT text-white' });
+      break;
+    default:
+      toast.info(msg, { className: 'bg-info-DEFAULT text-white' });
+      break;
+  }
+};
+
+// Sanitizes a filename by removing special characters and excess whitespace
+const sanitizeFilename = (filename) => {
+  // Unicode-aware regex to allow letters, numbers, and spaces
+  let sanitized = filename.replace(/[^\p{L}\p{N}\s]+/gu, '').trim();
+  // Replace multiple spaces with a single space
+  sanitized = sanitized.replace(/\s+/g, ' ');
+  return sanitized;
+};
+// -----------------------------------------------------------------
+
 
 function App() {
   // --- State Variables ---
@@ -82,7 +114,7 @@ function App() {
       localStorage.setItem('username', googleUsername);
       setIsLoggedIn(true);
       setUsername(googleUsername);
-      toast.success(`مرحباً بك، ${googleUsername}! تم تسجيل الدخول بنجاح عبر جوجل.`);
+      showNotification(`مرحباً بك، ${googleUsername}! تم تسجيل الدخول بنجاح عبر جوجل.`, 'success');
       navigate('/', { replace: true }); // Clean up URL query parameters
     }
   }, [location.search, navigate]);
@@ -120,40 +152,117 @@ function App() {
     return () => clearInterval(interval); // Cleanup function
   }, []);
 
-  // Effect to process the download queue sequentially
+  // --- Download Management Functions ---
+
+  // Polls the server to get real-time download status (progress, status, size)
+  const checkDownloadStatus = useCallback((downloadId) => { // تم إضافة useCallback
+    const interval = setInterval(async () => {
+      try {
+        const response = await fetch(`http://localhost:5000/download-status/${downloadId}`);
+        const data = await response.json();
+
+        setDownloads(prev => {
+          const updatedDownload = {
+            ...prev[downloadId],
+            progress: data.progress,
+            status: data.status,
+            fileSize: data.fileSize || prev[downloadId]?.fileSize,
+            format: data.format || prev[downloadId]?.format
+          };
+          return { ...prev, [downloadId]: updatedDownload };
+        });
+
+        // Stop polling and update UI/queue upon final status
+        if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
+          clearInterval(interval);
+          isProcessingQueueRef.current = false; // Allow next item to be processed
+
+          if (data.status === 'completed') {
+            showNotification(`اكتمل تحميل ${data.title}.`, 'success');
+            setDownloads(prev => ({
+              ...prev,
+              [downloadId]: {
+                ...prev[downloadId],
+                progress: 100,
+                status: 'completed',
+                // Construct final download URL
+                fileUrl: data.tempFilename ? `http://localhost:5000/download-final/${data.tempFilename}?title=${encodeURIComponent(data.title)}&format=${data.format}` : null,
+                fileSize: data.fileSize || prev[downloadId]?.fileSize,
+                format: data.format || prev[downloadId]?.format
+              }
+            }));
+          } else {
+            showNotification(`${data.status === 'cancelled' ? 'تم إلغاء' : 'فشل'} تحميل ${data.title}.`, data.status === 'cancelled' ? 'warning' : 'error');
+            // Remove failed/cancelled download from the active list
+            setDownloads(prevDownloads => {
+              const newDownloads = { ...prevDownloads };
+              delete newDownloads[downloadId];
+              return newDownloads;
+            });
+          }
+
+          setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove processed item from queue
+        }
+      } catch (error) {
+        console.error('Error checking download status:', error);
+        clearInterval(interval);
+        isProcessingQueueRef.current = false;
+        showNotification('فشل تتبع حالة التحميل.', 'error');
+        // Clean up UI state
+        setDownloads(prevDownloads => {
+          const newDownloads = { ...prevDownloads };
+          delete newDownloads[downloadId];
+          return newDownloads;
+        });
+        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the problematic item
+      }
+    }, 1000); // Poll every second
+    return () => clearInterval(interval); // Cleanup function for safety
+  }, [setDownloads, isProcessingQueueRef, setDownloadQueue]); // تم إضافة الاعتماديات
+
+  // Initiates the download for the next item in the queue
+  const processDownloadQueue = useCallback(async () => { // تم إضافة useCallback
+    // Only proceed if there are items and no download is currently in progress
+    if (downloadQueue.length > 0 && !isProcessingQueueRef.current) {
+      isProcessingQueueRef.current = true;
+      const nextVideo = downloadQueue[0];
+      try {
+        const sanitizedTitle = sanitizeFilename(nextVideo.title);
+        // Start the single video download via API
+        const response = await fetch(`http://localhost:5000/download-single?url=${encodeURIComponent(nextVideo.url)}&format=${nextVideo.format}&quality=${nextVideo.quality}&title=${encodeURIComponent(sanitizedTitle)}`);
+        const data = await response.json();
+
+        if (response.ok) {
+          // Add the download to the 'downloads' list to show progress
+          setDownloads(prev => ({
+            ...prev,
+            [data.downloadId]: {
+              title: sanitizedTitle,
+              status: 'in_progress',
+              progress: 0,
+              error: null,
+              isBatch: false,
+              format: nextVideo.format
+            }
+          }));
+          showNotification(`بدأ تنزيل ${nextVideo.title}.`, 'info');
+          checkDownloadStatus(data.downloadId); // Start polling for status updates
+        } else {
+          throw new Error(data.error);
+        }
+      } catch (error) {
+        console.error('Error starting download:', error);
+        isProcessingQueueRef.current = false;
+        showNotification(`فشل بدء التحميل: ${error.message}`, 'error');
+        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the failed item
+      }
+    }
+  }, [downloadQueue, isProcessingQueueRef, setDownloads, checkDownloadStatus, setDownloadQueue]); // تم إضافة الاعتماديات المطلوبة
+
+  // Effect to process the download queue sequentially (الـ useEffect المسبب للمشكلة)
   useEffect(() => {
     processDownloadQueue();
-  }, [downloadQueue]);
-
-
-  // --- Helper Functions ---
-
-  // Displays standardized notifications using react-toastify
-  const showNotification = (msg, type = 'info') => {
-    switch (type) {
-      case 'success':
-        toast.success(msg, { className: 'bg-accent-DEFAULT text-white' });
-        break;
-      case 'warning':
-        toast.warn(msg, { className: 'bg-warning-DEFAULT text-white' });
-        break;
-      case 'error':
-        toast.error(msg, { className: 'bg-danger-DEFAULT text-white' });
-        break;
-      default:
-        toast.info(msg, { className: 'bg-info-DEFAULT text-white' });
-        break;
-    }
-  };
-
-  // Sanitizes a filename by removing special characters and excess whitespace
-  const sanitizeFilename = (filename) => {
-    // Unicode-aware regex to allow letters, numbers, and spaces
-    let sanitized = filename.replace(/[^\p{L}\p{N}\s]+/gu, '').trim();
-    // Replace multiple spaces with a single space
-    sanitized = sanitized.replace(/\s+/g, ' ');
-    return sanitized;
-  };
+  }, [downloadQueue, processDownloadQueue]); // تم إضافة processDownloadQueue كاعتمادية
 
   // --- Search and Selection Handlers ---
 
@@ -225,111 +334,7 @@ function App() {
     setMessage('أدخل رابط فيديو، رابط قائمة تشغيل أو كلمة بحث. يدعم الآن منصات أخرى غير يوتيوب!');
   };
 
-  // --- Download Management Functions ---
-
-  // Polls the server to get real-time download status (progress, status, size)
-  const checkDownloadStatus = (downloadId) => {
-    const interval = setInterval(async () => {
-      try {
-        const response = await fetch(`http://localhost:5000/download-status/${downloadId}`);
-        const data = await response.json();
-
-        setDownloads(prev => {
-          const updatedDownload = {
-            ...prev[downloadId],
-            progress: data.progress,
-            status: data.status,
-            fileSize: data.fileSize || prev[downloadId]?.fileSize,
-            format: data.format || prev[downloadId]?.format
-          };
-          return { ...prev, [downloadId]: updatedDownload };
-        });
-
-        // Stop polling and update UI/queue upon final status
-        if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
-          clearInterval(interval);
-          isProcessingQueueRef.current = false; // Allow next item to be processed
-
-          if (data.status === 'completed') {
-            showNotification(`اكتمل تحميل ${data.title}.`, 'success');
-            setDownloads(prev => ({
-              ...prev,
-              [downloadId]: {
-                ...prev[downloadId],
-                progress: 100,
-                status: 'completed',
-                // Construct final download URL
-                fileUrl: data.tempFilename ? `http://localhost:5000/download-final/${data.tempFilename}?title=${encodeURIComponent(data.title)}&format=${data.format}` : null,
-                fileSize: data.fileSize || prev[downloadId]?.fileSize,
-                format: data.format || prev[downloadId]?.format
-              }
-            }));
-          } else {
-            showNotification(`${data.status === 'cancelled' ? 'تم إلغاء' : 'فشل'} تحميل ${data.title}.`, data.status === 'cancelled' ? 'warning' : 'error');
-            // Remove failed/cancelled download from the active list
-            setDownloads(prevDownloads => {
-              const newDownloads = { ...prevDownloads };
-              delete newDownloads[downloadId];
-              return newDownloads;
-            });
-          }
-
-          setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove processed item from queue
-        }
-      } catch (error) {
-        console.error('Error checking download status:', error);
-        clearInterval(interval);
-        isProcessingQueueRef.current = false;
-        showNotification('فشل تتبع حالة التحميل.', 'error');
-        // Clean up UI state
-        setDownloads(prevDownloads => {
-          const newDownloads = { ...prevDownloads };
-          delete newDownloads[downloadId];
-          return newDownloads;
-        });
-        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the problematic item
-      }
-    }, 1000); // Poll every second
-  };
-
-  // Initiates the download for the next item in the queue
-  const processDownloadQueue = async () => {
-    // Only proceed if there are items and no download is currently in progress
-    if (downloadQueue.length > 0 && !isProcessingQueueRef.current) {
-      isProcessingQueueRef.current = true;
-      const nextVideo = downloadQueue[0];
-      try {
-        const sanitizedTitle = sanitizeFilename(nextVideo.title);
-        // Start the single video download via API
-        const response = await fetch(`http://localhost:5000/download-single?url=${encodeURIComponent(nextVideo.url)}&format=${nextVideo.format}&quality=${nextVideo.quality}&title=${encodeURIComponent(sanitizedTitle)}`);
-        const data = await response.json();
-
-        if (response.ok) {
-          // Add the download to the 'downloads' list to show progress
-          setDownloads(prev => ({
-            ...prev,
-            [data.downloadId]: {
-              title: sanitizedTitle,
-              status: 'in_progress',
-              progress: 0,
-              error: null,
-              isBatch: false,
-              format: nextVideo.format
-            }
-          }));
-          showNotification(`بدأ تنزيل ${nextVideo.title}.`, 'info');
-          checkDownloadStatus(data.downloadId); // Start polling for status updates
-        } else {
-          throw new Error(data.error);
-        }
-      } catch (error) {
-        console.error('Error starting download:', error);
-        isProcessingQueueRef.current = false;
-        showNotification(`فشل بدء التحميل: ${error.message}`, 'error');
-        setDownloadQueue(prevQueue => prevQueue.slice(1)); // Remove the failed item
-      }
-    }
-  };
+  // --- Download Management Functions (المتبقية) ---
 
   // Adds a single video to the download queue
   const downloadSingleVideo = (video) => {
@@ -495,7 +500,7 @@ function App() {
     localStorage.removeItem('username');
     setIsLoggedIn(false);
     setUsername('');
-    toast.info('تم تسجيل الخروج بنجاح.');
+    showNotification('تم تسجيل الخروج بنجاح.', 'info');
     navigate('/login');
   };
 
@@ -545,7 +550,7 @@ function App() {
 
                 {/* 1. Application Title (يظهر أولاً على الموبايل) */}
                 <div className="relative z-10 text-center md:text-right w-full md:w-auto mb-4 md:mb-0">
-                  <h1 className="text-4xl font-extrabold drop-shadow-lg mb-1">سكوب</h1> {/* تقليل المسافة العمودية */}
+                  <h1 className="text-4xl font-extrabold drop-shadow-lg mb-1"> سكوب دونلودر</h1> {/* تقليل المسافة العمودية */}
                   {/* تقليل حجم الخط للموبايل واستخدام <br> لإجبار سطر جديد */}
                   <p className="text-md md:text-lg font-light">
                     ابحث عن فيديوهاتك المفضلة بلا عوائق،
@@ -858,7 +863,7 @@ function App() {
                     <button
                       onClick={downloadSelectedVideosIndividually}
                       disabled={selectedVideos.length === 0}
-                      className="flex-1 px-6 py-3 bg-gray-50 dark:bg-gray-700 rounded-lg font-semibold hover:bg-primary-dark transition-colors duration-300 shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                      className="flex-1 px-6 py-3 bg-gray-50 dark:bg-gray-700 rounded-lg font-semibold hover:bg-secondary-dark transition-colors duration-300 shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                     >
                       <ArrowDownTrayIcon className="h-5 w-5" /> تحميل الفيديوهات المحددة (منفرد)
                     </button>
